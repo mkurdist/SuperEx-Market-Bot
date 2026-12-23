@@ -43,6 +43,9 @@ from group_tools import (
 # مانیتور خبرهای لیست جدید (فقط اگر LISTING_CHAT_ID تنظیم شده باشد اجرا می‌شود)
 from listing_monitor import start_in_background as start_listing_monitor
 
+# داشبورد گرافیکی آمار گروه (ماژول مستقل و فقط‌خواندنی)
+from statistics_dashboard import dashboard_router
+
 # ---------------------------------------------------------
 # Configuration & Setup
 # ---------------------------------------------------------
@@ -581,6 +584,7 @@ async def process_chart_timeframe(query: types.CallbackQuery, callback_data: Cha
 # اتصال روتر ۳ قابلیت جدید
 # ---------------------------------------------------------
 dp.include_router(tools_router)
+dp.include_router(dashboard_router)   # باید قبل از group_tools باشد تا /stats گروه اصلی را بگیرد
 setup_group_tools(dp)   # middleware (شمارش + عضویت اجباری) و هندلر /stats
 
 # ---------------------------------------------------------

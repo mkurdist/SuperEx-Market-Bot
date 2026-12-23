@@ -187,25 +187,33 @@ def _get_conn() -> sqlite3.Connection:
 
 def _flush_sync(counts: Dict[Tuple[int, int, str], int], names: Dict[Tuple[int, int], Tuple[str, int]]) -> None:
     if _use_supabase():
+        # آپدیت تعداد پیام‌ها در Supabase (جدول msg_counts)
+        # هر ردیفی که ذخیره شد از counts حذف می‌شود تا در تلاش دوباره، دو بار شمرده نشود
+        if counts:
+            url = f"{SUPABASE_URL}/rest/v1/msg_counts"
+            for (c, u, d), n in list(counts.items()):
+                resp = requests.get(url, params={"chat_id": f"eq.{c}", "user_id": f"eq.{u}", "day": f"eq.{d}", "select": "cnt"},
+                                    headers=_supabase_headers(), timeout=(10, 20))
+                if resp.status_code >= 300:
+                    raise RuntimeError(f"Supabase HTTP {resp.status_code} (read msg_counts)")
+                rows = resp.json()
+                old_cnt = rows[0].get("cnt", 0) if rows else 0
+                resp = requests.post(f"{url}?on_conflict=chat_id,user_id,day",
+                                     json={"chat_id": c, "user_id": u, "day": d, "cnt": old_cnt + n},
+                                     headers=_supabase_headers("resolution=merge-duplicates,return=minimal"), timeout=(10, 20))
+                if resp.status_code >= 300:
+                    raise RuntimeError(f"Supabase HTTP {resp.status_code} (write msg_counts)")
+                del counts[(c, u, d)]
+
         # آپدیت نام کاربری در Supabase (جدول group_users)
         if names:
             rows_users = [{"chat_id": c, "user_id": u, "name": nm, "is_channel": bool(ch)} for (c, u), (nm, ch) in names.items()]
             for i in range(0, len(rows_users), 500):
-                requests.post(f"{SUPABASE_URL}/rest/v1/group_users?on_conflict=chat_id,user_id",
-                              json=rows_users[i:i + 500], headers=_supabase_headers("resolution=merge-duplicates,return=minimal"))
-        
-        # آپدیت تعداد پیام‌ها در Supabase (جدول msg_counts)
-        if counts:
-            for (c, u, d), n in counts.items():
-                url = f"{SUPABASE_URL}/rest/v1/msg_counts"
-                resp = requests.get(url, params={"chat_id": f"eq.{c}", "user_id": f"eq.{u}", "day": f"eq.{d}", "select": "cnt"}, headers=_supabase_headers())
-                old_cnt = 0
-                if resp.status_code == 200 and resp.json():
-                    old_cnt = resp.json()[0].get("cnt", 0)
-                new_cnt = old_cnt + n
-                requests.post(f"{url}?on_conflict=chat_id,user_id,day", 
-                              json={"chat_id": c, "user_id": u, "day": d, "cnt": new_cnt}, 
-                              headers=_supabase_headers("resolution=merge-duplicates,return=minimal"))
+                resp = requests.post(f"{SUPABASE_URL}/rest/v1/group_users?on_conflict=chat_id,user_id",
+                                     json=rows_users[i:i + 500], headers=_supabase_headers("resolution=merge-duplicates,return=minimal"),
+                                     timeout=(10, 20))
+                if resp.status_code >= 300:
+                    raise RuntimeError(f"Supabase HTTP {resp.status_code} (write group_users)")
         return
 
     # روش دیتابیس محلی (SQLite)
@@ -230,7 +238,7 @@ def _query_top_sync(chat_id: int, since_day: str, limit: int) -> List[Tuple[int,
         all_counts = []
         offset = 0
         while True:
-            resp = requests.get(counts_url, params={"chat_id": f"eq.{chat_id}", "day": f"gte.{since_day}", "select": "user_id,cnt", "limit": "1000", "offset": str(offset)}, headers=_supabase_headers())
+            resp = requests.get(counts_url, params={"chat_id": f"eq.{chat_id}", "day": f"gte.{since_day}", "select": "user_id,cnt", "order": "user_id.asc,day.asc", "limit": "1000", "offset": str(offset)}, headers=_supabase_headers())
             if resp.status_code != 200:
                 break
             data = resp.json()

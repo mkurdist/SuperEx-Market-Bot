@@ -8,3 +8,9 @@ python-dotenv==1.2.4
 uvloop==0.23.0
 beautifulsoup4==4.15.0
 six==1.17.0
+
+# --- statistics_dashboard ---
+Pillow==13.0.0
+arabic-reshaper==3.1.0
+python-bidi==0.6.12
+fonttools==4.69.1
