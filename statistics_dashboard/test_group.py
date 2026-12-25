@@ -52,10 +52,10 @@ def _from_tester(message: types.Message) -> bool:
 
 
 @test_router.message(_from_tester, Command("stats"))
-@test_router.message(_from_tester, F.text.regexp(r"^(آمار|امار)\s*(\d+)?$"))
+@test_router.message(_from_tester, F.text.regexp(r"^(آمار|امار)(\s*متنی)?\s*(\d+)?$"))
 async def on_test_text_stats(message: types.Message):
     """همان گزارش متنی، ولی از داده‌ی گروه اصلی."""
-    parts = message.text.replace("آمار", "آمار ").replace("امار", "امار ").split()
+    parts = message.text.replace("متنی", " ").replace("آمار", "آمار ").replace("امار", "امار ").split()
     days = int(parts[1]) if len(parts) > 1 and parts[1].isdecimal() else gt.STATS_WINDOW_DAYS
     days = min(max(days, 1), 400)
     # عمداً از _deliver_stats استفاده نمی‌شود: رد شدن ایموجی در گروه تست نباید روی گروه اصلی اثر بگذارد
