@@ -605,7 +605,7 @@ async def _is_group_admin(bot: Bot, chat_id: int, user_id: int) -> bool:
 
 
 @group_router.message(Command("stats"))
-@group_router.message(F.text.regexp(r"^(آمار|امار)\s*(\d+)?$"))
+@group_router.message(F.text.regexp(r"^(آمار|امار)(\s*متنی)?\s*(\d+)?$"))
 async def handle_stats_command(message: types.Message):
     chat = message.chat
     if chat.type not in ("group", "supergroup") or not _chat_allowed(chat.id):
@@ -625,7 +625,7 @@ async def handle_stats_command(message: types.Message):
             if len(parts) > 1 and parts[1].isdigit():
                 days = int(parts[1])
         else:
-            match = re.match(r"^(?:آمار|امار)\s*(\d+)?$", text_clean)
+            match = re.match(r"^(?:آمار|امار)(?:\s*متنی)?\s*(\d+)?$", text_clean)
             if match and match.group(1):
                 days = int(match.group(1))
 
