@@ -2,6 +2,7 @@
 """دستورها، دکمه‌ها و ارسال تصویر. دسترسی مطابق /stats فعلی: فقط ادمین‌های گروه."""
 import asyncio
 import logging
+import re
 import time
 from concurrent.futures import ThreadPoolExecutor
 from typing import Optional
@@ -120,7 +121,8 @@ def _dashboard_chat(message: types.Message) -> bool:
 
 @dashboard_router.message(_dashboard_chat, _enabled, Command("dashboard"))
 @dashboard_router.message(_dashboard_chat, _enabled, F.text.regexp(r"^داشبورد(\s+آمار)?\s*$"))
-@dashboard_router.message(_dashboard_chat, _stats_taken, Command("stats", magic=F.args.is_(None)))
+@dashboard_router.message(_dashboard_chat, _stats_taken, Command("stats"))
+@dashboard_router.message(_dashboard_chat, _stats_taken, F.text.regexp(r"^(آمار|امار)\s*(\d+)?\s*$"))
 async def on_dashboard_command(message: types.Message):
     chat_id = message.chat.id
     if chat_id == config.CHAT_ID and not await _is_allowed(message.bot, message.from_user, message.sender_chat):
@@ -130,10 +132,13 @@ async def on_dashboard_command(message: types.Message):
     _last_command[chat_id] = time.time()
     owner = 0 if message.sender_chat is not None else message.from_user.id
     try:
-        png, page, pages = await build(message.bot, "m", "w", 0)
+        number = re.search(r"\d+", message.text)
+        days = int(number.group()) if number else 7
+        rng = "d" if days <= 1 else "w" if days <= 7 else "m" if days <= 30 else "a"
+        png, page, pages = await build(message.bot, "m", rng, 0)
         await message.answer_photo(
             BufferedInputFile(png, filename="group-dashboard.png"),
-            reply_markup=keyboard("m", "w", page, pages, owner))
+            reply_markup=keyboard("m", rng, page, pages, owner))
     except DataUnavailable as e:
         logger.warning(f"[dashboard] database unavailable: {e}")
         await message.answer(ERROR_TEXT)
