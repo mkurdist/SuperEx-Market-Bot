@@ -49,7 +49,7 @@ def parse_item(row):
     flags = ('isRetweet', 'isReply', 'isQuoteStatus')
     if any(type(row.get(k)) is not bool for k in flags):
         raise ValueError('Missing or invalid tweet type flags')
-    if any(row[k] for k in flags):
+    if row['isRetweet'] or row['isReply']:
         return None
     author = row.get('author')
     if not isinstance(author, dict) or not isinstance(author.get('username'), str):
