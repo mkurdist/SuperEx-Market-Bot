@@ -1,11 +1,14 @@
-"""Apify -> Supabase -> Telegram. One Render instance; no X polling."""
+"""FxTwitter -> Supabase (seen_tweets) -> Telegram. One Render instance; no Apify.
+
+Every TWEETS_POLL_SECONDS (default 30 min) the latest tweets of TWEETS_HANDLE are
+read from the public FxTwitter API v2, new ones are claimed in the existing
+`seen_tweets` table and sent to Telegram.
+"""
 import asyncio
-import hmac
 import logging
 import os
-import re
+import time
 from datetime import datetime, timezone
-from email.utils import parsedate_to_datetime
 from urllib.parse import urlsplit
 
 import aiohttp
@@ -13,22 +16,47 @@ from aiohttp import web
 from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError, TelegramRetryAfter
 
 log = logging.getLogger(__name__)
-_ALLOWED = {'superexpersian'}
-_ID = re.compile(r'^[A-Za-z0-9_-]{1,100}$')
+
+HANDLE = os.getenv('TWEETS_HANDLE', 'SuperExPersian').strip().lstrip('@')
+_ALLOWED = {HANDLE.lower()}
+API_URL = 'https://api.fxtwitter.com/2/profile/{}/statuses'
+USER_AGENT = 'SuperExBot/1.0 (telegram tweet relay)'
+FAIL_ALERT_AFTER = 3          # consecutive failed polls before alerting the admin
+ALERT_REPEAT_SECONDS = 10800  # repeat the alert at most every 3 hours
+
+
+def _env_int(name, default, lo, hi):
+    try:
+        value = int(os.getenv(name, '').strip() or default)
+    except ValueError:
+        value = default
+    return max(lo, min(hi, value))
+
+
+def _env_bool(name, default):
+    raw = os.getenv(name, '').strip().lower()
+    if not raw:
+        return default
+    return raw in ('1', 'true', 'yes', 'on')
 
 
 def first_photo(row):
     media = row.get('media')
-    if not isinstance(media, list):
+    if not isinstance(media, dict):
         return None
-    for entry in media:
-        if not isinstance(entry, dict) or entry.get('type') != 'photo':
+    photos = media.get('photos')
+    if not isinstance(photos, list):
+        return None
+    for entry in photos:
+        if not isinstance(entry, dict):
             continue
-        url = entry.get('mediaUrl')
+        url = entry.get('url')
         if isinstance(url, str):
             parsed = urlsplit(url)
-            if parsed.scheme == 'https' and parsed.hostname == 'pbs.twimg.com' and not parsed.username and not parsed.password:
-                return url
+            if (parsed.scheme == 'https' and parsed.hostname == 'pbs.twimg.com'
+                    and not parsed.username and not parsed.password):
+                # "orig" can exceed Telegram's 5 MB limit for URL photos.
+                return url.replace('name=orig', 'name=large')
     return None
 
 
@@ -40,34 +68,29 @@ def truncate_utf16(text, limit):
     return text.encode('utf-16-le')[:limit * 2].decode('utf-16-le', errors='ignore')
 
 
-def parse_item(row):
+def parse_item(row, skip_quotes=False):
+    """Return a tweet dict, None for rows that must be ignored, or raise ValueError."""
     if not isinstance(row, dict):
-        raise ValueError('Dataset row is not an object')
-    # Actor diagnostic rows are not tweets.
-    if row.get('status') == 'zero-output' or str(row.get('id', '')).startswith('diag:'):
-        return None
-    flags = ('isRetweet', 'isReply', 'isQuoteStatus')
-    if any(type(row.get(k)) is not bool for k in flags):
-        raise ValueError('Missing or invalid tweet type flags')
-    if row['isRetweet'] or row['isReply']:
+        raise ValueError('Row is not an object')
+    if row.get('type') != 'status':
         return None
     author = row.get('author')
-    if not isinstance(author, dict) or not isinstance(author.get('username'), str):
-        raise ValueError('Missing author.username')
-    username = author['username']
+    if not isinstance(author, dict) or not isinstance(author.get('screen_name'), str):
+        raise ValueError('Missing author.screen_name')
+    username = author['screen_name']
     if username.lower() not in _ALLOWED:
         return None
-    tweet_id, text, created = row.get('id'), row.get('text'), row.get('createdAt')
-    if not isinstance(tweet_id, str) or not tweet_id.isdigit() or not isinstance(text, str) or not isinstance(created, str):
+    # Reposts and replies are not relayed (same as the old Apify filter).
+    if row.get('reposted_by') or row.get('replying_to'):
+        return None
+    if skip_quotes and row.get('quote'):
+        return None
+    tweet_id, text, stamp = row.get('id'), row.get('text'), row.get('created_timestamp')
+    if (not isinstance(tweet_id, str) or not tweet_id.isdigit() or not isinstance(text, str)
+            or type(stamp) is not int):
         raise ValueError('Invalid tweet id, text, or timestamp')
-    try:
-        stamp = parsedate_to_datetime(created)
-        if stamp.tzinfo is None:
-            raise ValueError('timezone missing')
-    except (TypeError, ValueError, OverflowError) as exc:
-        raise ValueError('Invalid createdAt') from exc
     return {'id': tweet_id, 'text': text, 'username': username,
-            'time': stamp.astimezone(timezone.utc), 'photo': first_photo(row),
+            'time': datetime.fromtimestamp(stamp, timezone.utc), 'photo': first_photo(row),
             'url': f'https://x.com/{username}/status/{tweet_id}'}
 
 
@@ -84,21 +107,23 @@ def message_for(item, max_units=3900):
 class TweetsFeature:
     def __init__(self, bot, session):
         self.bot, self.http = bot, session
-        self.secret = os.getenv('APIFY_WEBHOOK_SECRET', '').strip()
-        self.token = os.getenv('APIFY_TOKEN', '').strip()
         self.url = os.getenv('SUPABASE_URL', '').strip().rstrip('/')
         self.key = os.getenv('SUPABASE_KEY', '').strip()
         self.chat = int(os.environ['TWEETS_CHAT_ID'])
         self.admin = int(os.environ['ADMIN_CHAT_ID'])
-        self.seed = os.getenv('TWEETS_SEED_MODE', 'true').lower() in ('1', 'true', 'yes', 'on')
-        if not all((self.secret, self.token, self.url, self.key)):
+        if not (self.url and self.key):
             raise ValueError('Missing tweet configuration')
         self.headers = {'apikey': self.key, 'Authorization': 'Bearer ' + self.key}
+        self.interval = _env_int('TWEETS_POLL_SECONDS', 1800, 300, 86400)
+        self.count = _env_int('TWEETS_COUNT', 15, 1, 100)
+        self.max_age = _env_int('TWEETS_MAX_AGE_HOURS', 72, 1, 24 * 30)
+        self.skip_quotes = _env_bool('TWEETS_SKIP_QUOTES', False)
         self.task = None
-        self.wakeup = asyncio.Event()
-        self.started = datetime.now(timezone.utc)
+        self.failures = 0
         self.last_alert = None
+        self.alerted = False
 
+    # ---------- Supabase ----------
     async def db(self, path, method='GET', **kwargs):
         headers = dict(self.headers)
         headers.update(kwargs.pop('headers', {}))
@@ -110,9 +135,7 @@ class TweetsFeature:
                 raise RuntimeError(f'Supabase HTTP {r.status}')
             return await r.json(content_type=None) if body else None
 
-    async def rpc(self, name, payload):
-        return await self.db('rpc/' + name, 'POST', json=payload)
-
+    # ---------- Telegram ----------
     async def alert(self, message):
         try:
             await self.bot.send_message(self.admin, message, parse_mode=None)
@@ -120,44 +143,6 @@ class TweetsFeature:
         except Exception:
             log.exception('Failed to send admin alert')
             return False
-
-    async def webhook(self, request):
-        if not hmac.compare_digest(request.headers.get('X-Apify-Secret', ''), self.secret):
-            return web.Response(status=401, text='Unauthorized')
-        try:
-            p = await request.json()
-            event, res = p['eventType'], p['resource']
-            run_id = res['id']
-            if not isinstance(run_id, str) or not _ID.fullmatch(run_id):
-                raise ValueError('invalid run id')
-            if event == 'ACTOR.RUN.SUCCEEDED':
-                dataset = res['defaultDatasetId']
-                if not isinstance(dataset, str) or not _ID.fullmatch(dataset):
-                    raise ValueError('invalid dataset id')
-            elif event in ('ACTOR.RUN.FAILED', 'ACTOR.RUN.TIMED_OUT', 'ACTOR.RUN.ABORTED'):
-                dataset = None
-            else:
-                return web.Response(status=400, text='Unsupported event')
-            await self.rpc('tweets_enqueue', {'p_run_id': run_id, 'p_dataset': dataset, 'p_event': event})
-        except (ValueError, KeyError, TypeError):
-            return web.Response(status=400, text='Invalid payload')
-        except Exception:
-            log.exception('Could not persist webhook')
-            return web.Response(status=503, text='Retry later')
-        self.wakeup.set()
-        return web.Response(status=200, text='Accepted')
-
-    async def fetch_dataset(self, dataset):
-        url = f'https://api.apify.com/v2/datasets/{dataset}/items'
-        async with self.http.get(url, headers={'Authorization': 'Bearer ' + self.token},
-                                 params={'format': 'json', 'clean': 'false'},
-                                 timeout=aiohttp.ClientTimeout(total=30)) as r:
-            if r.status != 200:
-                raise RuntimeError(f'Apify dataset HTTP {r.status}')
-            data = await r.json(content_type=None)
-        if not isinstance(data, list):
-            raise ValueError('Dataset is not a list')
-        return data
 
     async def send_tweet(self, tweet):
         photo = tweet.get('photo')
@@ -173,19 +158,37 @@ class TweetsFeature:
                 log.warning('Photo rejected for tweet %s; sending text', tweet['id'])
         await self.bot.send_message(self.chat, message_for(tweet), parse_mode=None)
 
-    async def process(self, job):
-        if job['event_type'] != 'ACTOR.RUN.SUCCEEDED':
-            if not await self.alert('⚠️ اجرای Apify ناموفق بود: ' + job['event_type'] + '\nRun: ' + job['run_id']):
-                raise RuntimeError('Admin alert failed')
-            return
-        rows = await self.fetch_dataset(job['dataset_id'])
-        tweets = [t for row in rows if (t := parse_item(row)) is not None]
+    # ---------- FxTwitter ----------
+    async def fetch(self):
+        timeout = aiohttp.ClientTimeout(total=25)
+        headers = {'User-Agent': USER_AGENT, 'Accept': 'application/json'}
+        async with self.http.get(API_URL.format(HANDLE), params={'count': str(self.count)},
+                                 headers=headers, timeout=timeout) as r:
+            if r.status != 200:
+                raise RuntimeError(f'FxTwitter HTTP {r.status}')
+            data = await r.json(content_type=None)
+        if not isinstance(data, dict) or data.get('code') != 200 or not isinstance(data.get('results'), list):
+            raise ValueError('Unexpected FxTwitter response')
+        return data['results']
+
+    async def poll(self):
+        rows = await self.fetch()
+        # The account always has tweets, so an empty list means something is wrong.
+        if not rows:
+            raise RuntimeError('FxTwitter returned no tweets')
+        cutoff = time.time() - self.max_age * 3600
+        tweets, bad = [], 0
+        for row in rows:
+            try:
+                tweet = parse_item(row, self.skip_quotes)
+            except ValueError:
+                bad += 1
+                continue
+            if tweet and tweet['time'].timestamp() >= cutoff:
+                tweets.append(tweet)
+        if bad == len(rows):
+            raise RuntimeError('FxTwitter rows could not be parsed')
         tweets.sort(key=lambda t: (t['time'], int(t['id'])))
-        # Atomic initial seed, including an empty first successful dataset.
-        seeded = await self.rpc('tweets_initialize', {'p_ids': [t['id'] for t in tweets], 'p_seed': self.seed})
-        if seeded:
-            log.info('Initial seed completed: %d tweets', len(tweets))
-            return
         for tweet in tweets:
             claimed = await self.db('seen_tweets?on_conflict=tweet_id', 'POST',
                 json={'tweet_id': tweet['id']},
@@ -205,41 +208,39 @@ class TweetsFeature:
                 log.exception('Telegram result uncertain for tweet %s', tweet['id'])
                 await self.alert('⚠️ نتیجه ارسال این توییت نامشخص است؛ برای جلوگیری از تکرار، خودکار دوباره ارسال نمی‌شود. ID: ' + tweet['id'])
 
-    async def monitor(self):
-        rows = await self.db('tweets_state', params={'id': 'eq.1', 'select': 'last_success_at,monitoring_since'})
-        last = (rows[0]['last_success_at'] or rows[0]['monitoring_since']) if rows else None
-        reference = datetime.fromisoformat(last.replace('Z', '+00:00')) if last else self.started
-        now = datetime.now(timezone.utc)
-        if (now - reference).total_seconds() >= 10800 and (not self.last_alert or (now - self.last_alert).total_seconds() >= 10800):
-            if await self.alert('⚠️ بیش از ۳ ساعت وب‌هوک موفق Apify دریافت نشده است. وضعیت Render و Apify را بررسی کنید.'):
-                self.last_alert = now
-        elif (now - reference).total_seconds() < 10800:
-            self.last_alert = None
+    # ---------- health / alerts ----------
+    async def on_success(self):
+        if self.alerted:
+            await self.alert('✅ دریافت تویت‌ها دوباره به حالت عادی برگشت.')
+        self.failures, self.alerted, self.last_alert = 0, False, None
+
+    async def on_failure(self, exc):
+        self.failures += 1
+        now = time.time()
+        if self.failures >= FAIL_ALERT_AFTER and (
+                self.last_alert is None or now - self.last_alert >= ALERT_REPEAT_SECONDS):
+            sent = await self.alert(
+                f'⚠️ دریافت تویت‌های {HANDLE} {self.failures} بار پشت‌سر‌هم ناموفق بود.\n'
+                f'{type(exc).__name__}: {str(exc)[:200]}')
+            if sent:
+                self.last_alert, self.alerted = now, True
 
     async def run(self):
+        await asyncio.sleep(20)
         while True:
             try:
-                job = await self.rpc('tweets_claim_job', {})
-                if job:
-                    try:
-                        await self.process(job)
-                        await self.rpc('tweets_finish_job', {'p_run_id': job['run_id'], 'p_ok': True})
-                    except Exception:
-                        log.exception('Tweet job failed: %s', job['run_id'])
-                        await self.alert('⚠️ پردازش دیتاست Apify ناموفق بود؛ دوباره تلاش می‌شود. Run: ' + job['run_id'])
-                        await self.rpc('tweets_finish_job', {'p_run_id': job['run_id'], 'p_ok': False})
-                else:
-                    await self.monitor()
-                    self.wakeup.clear()
-                    try:
-                        await asyncio.wait_for(self.wakeup.wait(), timeout=60)
-                    except asyncio.TimeoutError:
-                        pass
+                await self.poll()
+                await self.on_success()
             except asyncio.CancelledError:
                 raise
-            except Exception:
-                log.exception('Tweets worker error')
-                await asyncio.sleep(60)
+            except Exception as exc:
+                log.exception('Tweets poll failed')
+                await self.on_failure(exc)
+            await asyncio.sleep(self.interval)
+
+    async def legacy_webhook(self, request):
+        # Old Apify schedule may still call this; answer 200 so it does not keep retrying.
+        return web.Response(status=200, text='Apify is no longer used')
 
     async def start(self, app):
         self.task = asyncio.create_task(self.run())
@@ -255,6 +256,6 @@ class TweetsFeature:
 
 def setup_tweets_feature(app, bot, session):
     feature = TweetsFeature(bot, session)
-    app.router.add_post('/apify-webhook', feature.webhook)
+    app.router.add_post('/apify-webhook', feature.legacy_webhook)
     app.on_startup.append(feature.start)
     app.on_cleanup.append(feature.stop)
