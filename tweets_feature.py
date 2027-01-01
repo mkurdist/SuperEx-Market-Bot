@@ -21,7 +21,9 @@ log = logging.getLogger(__name__)
 HANDLE = os.getenv('TWEETS_HANDLE', 'SuperExPersian').strip().lstrip('@')
 _ALLOWED = {HANDLE.lower()}
 API_URL = 'https://api.fxtwitter.com/2/profile/{}/statuses'
-USER_AGENT = 'SuperExBot/1.0 (telegram tweet relay)'
+USER_AGENT = os.getenv('TWEETS_USER_AGENT', '').strip() or (
+    'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
+    '(KHTML, like Gecko) Chrome/124.0 Safari/537.36')
 FAIL_ALERT_AFTER = 3          # consecutive failed polls before alerting the admin
 ALERT_REPEAT_SECONDS = 10800  # repeat the alert at most every 3 hours
 
