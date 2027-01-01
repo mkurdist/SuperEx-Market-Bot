@@ -5,6 +5,7 @@ read from the public FxTwitter API v2, new ones are claimed in the existing
 `seen_tweets` table and sent to Telegram.
 """
 import asyncio
+import json
 import logging
 import os
 import time
@@ -115,7 +116,7 @@ class TweetsFeature:
             raise ValueError('Missing tweet configuration')
         self.headers = {'apikey': self.key, 'Authorization': 'Bearer ' + self.key}
         self.interval = _env_int('TWEETS_POLL_SECONDS', 1800, 300, 86400)
-        self.count = _env_int('TWEETS_COUNT', 15, 1, 100)
+        self.count = _env_int('TWEETS_COUNT', 5, 1, 100)
         self.max_age = _env_int('TWEETS_MAX_AGE_HOURS', 72, 1, 24 * 30)
         self.skip_quotes = _env_bool('TWEETS_SKIP_QUOTES', False)
         self.task = None
@@ -162,14 +163,30 @@ class TweetsFeature:
     async def fetch(self):
         timeout = aiohttp.ClientTimeout(total=25)
         headers = {'User-Agent': USER_AGENT, 'Accept': 'application/json'}
-        async with self.http.get(API_URL.format(HANDLE), params={'count': str(self.count)},
-                                 headers=headers, timeout=timeout) as r:
-            if r.status != 200:
-                raise RuntimeError(f'FxTwitter HTTP {r.status}')
-            data = await r.json(content_type=None)
-        if not isinstance(data, dict) or data.get('code') != 200 or not isinstance(data.get('results'), list):
-            raise ValueError('Unexpected FxTwitter response')
-        return data['results']
+        url = API_URL.format(HANDLE)
+        last = None
+        # 3 attempts. A small "count" (5) is what works reliably on FxTwitter;
+        # larger values and no value at all returned 500/404 in testing.
+        params = {'count': str(self.count)}
+        for attempt in range(3):
+            if attempt:
+                await asyncio.sleep(5 * attempt)
+            try:
+                async with self.http.get(url, params=params, headers=headers, timeout=timeout) as r:
+                    body = await r.text()
+                    if r.status != 200:
+                        last = RuntimeError(f'FxTwitter HTTP {r.status}: {body[:150]!r}')
+                        log.warning('FxTwitter attempt %d failed: %s', attempt + 1, last)
+                        continue
+                data = json.loads(body)
+                if (not isinstance(data, dict) or data.get('code') != 200
+                        or not isinstance(data.get('results'), list)):
+                    raise ValueError(f'Unexpected FxTwitter response: {body[:150]!r}')
+                return data['results']
+            except (aiohttp.ClientError, asyncio.TimeoutError, ValueError) as exc:
+                last = exc
+                log.warning('FxTwitter attempt %d failed: %s', attempt + 1, exc)
+        raise last
 
     async def poll(self):
         rows = await self.fetch()
@@ -189,6 +206,7 @@ class TweetsFeature:
         if bad == len(rows):
             raise RuntimeError('FxTwitter rows could not be parsed')
         tweets.sort(key=lambda t: (t['time'], int(t['id'])))
+        sent = 0
         for tweet in tweets:
             claimed = await self.db('seen_tweets?on_conflict=tweet_id', 'POST',
                 json={'tweet_id': tweet['id']},
@@ -197,6 +215,7 @@ class TweetsFeature:
                 continue
             try:
                 await self.send_tweet(tweet)
+                sent += 1
             except (TelegramBadRequest, TelegramForbiddenError, TelegramRetryAfter) as exc:
                 # Explicit Telegram rejection: no message was accepted; release claim.
                 await self.db('seen_tweets', 'DELETE', params={'tweet_id': 'eq.' + tweet['id']},
@@ -207,6 +226,7 @@ class TweetsFeature:
                 # Unknown result (including timeout): keep claim to avoid duplicates.
                 log.exception('Telegram result uncertain for tweet %s', tweet['id'])
                 await self.alert('⚠️ نتیجه ارسال این توییت نامشخص است؛ برای جلوگیری از تکرار، خودکار دوباره ارسال نمی‌شود. ID: ' + tweet['id'])
+        log.info('Tweets poll OK: %d rows, %d recent, %d sent', len(rows), len(tweets), sent)
 
     # ---------- health / alerts ----------
     async def on_success(self):
@@ -226,6 +246,7 @@ class TweetsFeature:
                 self.last_alert, self.alerted = now, True
 
     async def run(self):
+        log.info('Tweets feature started: @%s every %ds (FxTwitter)', HANDLE, self.interval)
         await asyncio.sleep(20)
         while True:
             try:
